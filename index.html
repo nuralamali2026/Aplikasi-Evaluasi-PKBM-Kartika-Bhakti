@@ -1829,18 +1829,24 @@ function doPost(e) {
             if (urlAssignedTutorOverride) {
                 const matchedOverride = list.find(t => t.name.toLowerCase() === urlAssignedTutorOverride.toLowerCase());
                 if (matchedOverride) {
+                    const isSameAsActive = matchedOverride.name.toLowerCase() === String(appConfig.activeTutor || "").trim().toLowerCase();
                     return {
                         name: matchedOverride.name,
-                        photoDataUrl: matchedOverride.photoDataUrl || (matchedOverride.name === appConfig.activeTutor ? (appConfig.activeTutorPhoto || "") : "")
+                        photoDataUrl: matchedOverride.photoDataUrl || (isSameAsActive ? (appConfig.activeTutorPhoto || "") : "")
                     };
                 }
-                return { name: urlAssignedTutorOverride, photoDataUrl: "" };
+                return {
+                    name: urlAssignedTutorOverride,
+                    photoDataUrl: urlAssignedTutorOverride.toLowerCase() === String(appConfig.activeTutor || "").trim().toLowerCase()
+                        ? (appConfig.activeTutorPhoto || "")
+                        : ""
+                };
             }
             const found = list.find(t => t.name.toLowerCase() === String(appConfig.activeTutor || "").trim().toLowerCase());
             if (found) {
                 return {
                     name: found.name,
-                    photoDataUrl: found.photoDataUrl || appConfig.activeTutorPhoto || ""
+                    photoDataUrl: appConfig.activeTutorPhoto || found.photoDataUrl || ""
                 };
             }
             return {
@@ -2308,6 +2314,24 @@ function doPost(e) {
                 heroTutorAvatar.innerHTML = activeProf.photoDataUrl
                     ? `<img src="${activeProf.photoDataUrl}" alt="Foto Pengawas" class="w-full h-full object-cover">`
                     : `<i class="fa-solid fa-user-tie text-amber-300 text-lg"></i>`;
+            }
+
+            const examTutorNameEl = document.getElementById("examTutorNameLabel");
+            const examTutorAvatarEl = document.getElementById("examTutorAvatar");
+            if (examTutorNameEl) examTutorNameEl.textContent = activeProf.name;
+            if (examTutorAvatarEl) {
+                examTutorAvatarEl.innerHTML = activeProf.photoDataUrl
+                    ? `<img src="${activeProf.photoDataUrl}" alt="Foto Pengawas" class="w-full h-full object-cover">`
+                    : `<i class="fa-solid fa-user-tie text-xs"></i>`;
+            }
+
+            const supAvatar = document.getElementById("modalSupervisorAvatar");
+            const supName = document.getElementById("modalSupervisorName");
+            if (supName) supName.textContent = activeProf.name;
+            if (supAvatar) {
+                supAvatar.innerHTML = activeProf.photoDataUrl
+                    ? `<img src="${activeProf.photoDataUrl}" alt="Foto Pengawas" class="w-full h-full object-cover">`
+                    : `<i class="fa-solid fa-user-tie text-2xl text-amber-300"></i>`;
             }
             if (heroKkm) heroKkm.textContent = String(appConfig.passingGrade);
 
@@ -3851,6 +3875,7 @@ function doPost(e) {
                     list.push({ name, photoDataUrl: finalTutorPhoto });
                 }
             }
+            urlAssignedTutorOverride = null;
             appConfig.savedTutors = list;
             appConfig.activeTutor = name;
             appConfig.activeTutorPhoto = finalTutorPhoto;
@@ -3870,6 +3895,7 @@ function doPost(e) {
             const list = (appConfig.savedTutors || []).map(normalizeTutorEntry);
             const chosen = list[idx];
             if (!chosen) return;
+            urlAssignedTutorOverride = null;
             appConfig.activeTutor = chosen.name;
             appConfig.activeTutorPhoto = chosen.photoDataUrl || "";
             appConfig.configRevision = Number(appConfig.configRevision || 0) + 1;
@@ -3878,7 +3904,7 @@ function doPost(e) {
             saveAppConfig(false);
             const ok = await pushAppConfigToCloud();
             showToast(ok
-                ? `Pengawas aktif diubah ke: ${chosen.name} (sudah terbarui di semua HP)`
+                ? `Pengawas aktif diubah ke: ${chosen.name} (foto & nama sudah terbarui di semua HP)`
                 : `Pengawas aktif diubah ke: ${chosen.name}`, "success");
         };
 
@@ -4825,11 +4851,42 @@ function doPost(e) {
                 const reader = new FileReader();
                 reader.onload = ev => {
                     const img = new Image();
-                    img.onload = () => {
-                        processCroppedPortraitPhoto(img, dataUrl => {
+                    img.onload = async () => {
+                        processCroppedPortraitPhoto(img, async dataUrl => {
                             draftTutorPhotoDataUrl = dataUrl;
                             updateDraftTutorPhotoUI();
-                            showToast("Foto Guru / Tutor Pengawas siap disimpan!", "success");
+                            const typedName = (document.getElementById("tutorNameInput")?.value || "").trim();
+                            const targetName = typedName || appConfig.activeTutor || "Tutor PKBM Kartika Bhakti";
+                            const list = (appConfig.savedTutors || []).map(normalizeTutorEntry);
+
+                            if (editingTutorIndex >= 0 && editingTutorIndex < list.length) {
+                                list[editingTutorIndex].photoDataUrl = dataUrl;
+                                if (typedName) list[editingTutorIndex].name = typedName;
+                                if (list[editingTutorIndex].name.toLowerCase() === String(appConfig.activeTutor || "").toLowerCase()) {
+                                    appConfig.activeTutor = list[editingTutorIndex].name;
+                                    appConfig.activeTutorPhoto = dataUrl;
+                                }
+                            } else {
+                                const matchIdx = list.findIndex(t => t.name.toLowerCase() === targetName.toLowerCase());
+                                if (matchIdx >= 0) {
+                                    list[matchIdx].photoDataUrl = dataUrl;
+                                } else {
+                                    list.push({ name: targetName, photoDataUrl: dataUrl });
+                                }
+                                appConfig.activeTutor = targetName;
+                                appConfig.activeTutorPhoto = dataUrl;
+                            }
+
+                            urlAssignedTutorOverride = null;
+                            appConfig.savedTutors = list;
+                            appConfig.configRevision = Number(appConfig.configRevision || 0) + 1;
+                            appConfig.updatedAt = Date.now();
+                            setSettingsDirtyState(false);
+                            saveAppConfig(false);
+                            const ok = await pushAppConfigToCloud();
+                            showToast(ok
+                                ? "Foto Guru / Tutor Pengawas langsung diperbarui & tersinkron ke semua HP!"
+                                : "Foto Pengawas berhasil diganti di tampilan utama!", "success");
                         });
                     };
                     img.src = ev.target.result;
