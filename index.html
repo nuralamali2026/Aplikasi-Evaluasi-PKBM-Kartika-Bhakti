@@ -1088,7 +1088,10 @@
             UNLOCKS: "pkbm_kb_retake_unlocks_v6"
         };
 
-        const DEFAULT_CLOUD_ENDPOINT = "https://pkbm-kartika-bhakti-default-rtdb.asia-southeast1.firebasedatabase.app/evaluasi_kb.json";
+        const DEFAULT_CLOUD_ENDPOINT = "https://jsonblob.com/api/jsonBlob/0195a8f2-7c4b-7d1e-9a3f-8b2c4e6f1092";
+        const BUILTIN_BACKUP_CLOUD_URLS = [
+            "https://jsonblob.com/api/jsonBlob/0195a8f2-7c4b-7d1e-9a3f-8b2c4e6f1092"
+        ];
 
         const GOOGLE_APPS_SCRIPT_CODE = `// ==================== GOOGLE APPS SCRIPT SERVER - PKBM KARTIKA BHAKTI ====================
 // Cara Pasang:
@@ -1897,6 +1900,12 @@ function doPost(e) {
         function getCloudBaseUrls() {
             const raw = getActiveCloudEndpoint();
             if (!raw) return null;
+            if (raw.includes("jsonblob.com")) {
+                return {
+                    isJsonBlob: true,
+                    blobUrl: raw.replace(/^http:\/\//i, "https://")
+                };
+            }
             if (raw.includes("firebaseio.com") || raw.includes("firebasedatabase.app")) {
                 const root = raw.replace(/\/evaluasi_kb\.json(\?.*)?$/, ".json");
                 return {
@@ -1913,6 +1922,65 @@ function doPost(e) {
             };
         }
 
+        async function fetchJsonBlobState(blobUrl) {
+            try {
+                const res = await fetch(blobUrl, {
+                    method: "GET",
+                    headers: { "Accept": "application/json" },
+                    cache: "no-store"
+                });
+                if (!res.ok) return null;
+                const data = await res.json();
+                return (data && typeof data === "object") ? data : null;
+            } catch (e) {
+                return null;
+            }
+        }
+
+        async function saveJsonBlobState(blobUrl, partialPatch) {
+            try {
+                const existing = (await fetchJsonBlobState(blobUrl)) || {};
+                const mergedState = {
+                    ...existing,
+                    ...partialPatch,
+                    lastSyncedAt: Date.now()
+                };
+                const res = await fetch(blobUrl, {
+                    method: "PUT",
+                    headers: {
+                        "Content-Type": "application/json",
+                        "Accept": "application/json"
+                    },
+                    body: JSON.stringify(mergedState)
+                });
+                if (res.ok) return true;
+
+                // Jika blob belum ada / kedaluwarsa, buat blob baru & perbarui endpoint
+                const createRes = await fetch("https://jsonblob.com/api/jsonBlob", {
+                    method: "POST",
+                    headers: {
+                        "Content-Type": "application/json",
+                        "Accept": "application/json"
+                    },
+                    body: JSON.stringify(mergedState)
+                });
+                if (createRes.ok) {
+                    const newLoc = createRes.headers.get("Location") || createRes.headers.get("location");
+                    if (newLoc) {
+                        const secureLoc = newLoc.replace(/^http:\/\//i, "https://");
+                        appConfig.cloudEndpointUrl = secureLoc;
+                        try { localStorage.setItem(STORAGE_KEYS.CONFIG, JSON.stringify(appConfig)); } catch (err) {}
+                        const sCloud = document.getElementById("settingCloudEndpointInput");
+                        if (sCloud) sCloud.value = secureLoc;
+                    }
+                    return true;
+                }
+                return false;
+            } catch (e) {
+                return false;
+            }
+        }
+
         function compressDataUrlForCloudSync(dataUrl, maxDim = 140, quality = 0.72, isPng = false) {
             return new Promise(resolve => {
                 if (!dataUrl || typeof dataUrl !== "string" || !dataUrl.startsWith("data:image")) {
@@ -1927,17 +1995,17 @@ function doPost(e) {
                 img.onload = () => {
                     try {
                         const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
-                        const w = Math.max(1, Math.round(img.width * scale));
-                        const h = Math.max(1, Math.round(img.height * scale));
                         const canvas = document.createElement("canvas");
-                        canvas.width = w;
-                        canvas.height = h;
+                        canvas.width = Math.max(1, Math.round(img.width * scale));
+                        canvas.height = Math.max(1, Math.round(img.height * scale));
                         const ctx = canvas.getContext("2d");
-                        ctx.drawImage(img, 0, 0, w, h);
-                        const out = isPng ? canvas.toDataURL("image/png") : canvas.toDataURL("image/jpeg", quality);
-                        resolve(out.length <= 120000 ? out : "");
+                        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+                        const out = isPng
+                            ? canvas.toDataURL("image/png")
+                            : canvas.toDataURL("image/jpeg", quality);
+                        resolve(out.length <= 140000 ? out : canvas.toDataURL("image/jpeg", 0.55));
                     } catch (err) {
-                        resolve("");
+                        resolve(dataUrl.length <= 140000 ? dataUrl : "");
                     }
                 };
                 img.onerror = () => resolve("");
@@ -1948,45 +2016,37 @@ function doPost(e) {
         async function pushAppConfigToCloud() {
             const urls = getCloudBaseUrls();
             if (!urls) return false;
-
-            const normalizedTutors = (appConfig.savedTutors || []).map(normalizeTutorEntry);
-            const activeNameLower = String(appConfig.activeTutor || "").trim().toLowerCase();
-            normalizedTutors.sort((a, b) => {
-                const aAct = a.name.trim().toLowerCase() === activeNameLower ? 0 : 1;
-                const bAct = b.name.trim().toLowerCase() === activeNameLower ? 0 : 1;
-                return aAct - bAct;
-            });
-
-            const compressedLogo = await compressDataUrlForCloudSync(appConfig.orgLogoDataUrl || "", 150, 0.8, true);
-            const compressedActivePhoto = await compressDataUrlForCloudSync(appConfig.activeTutorPhoto || "", 140, 0.72, false);
-
-            const compressedTutors = [];
-            for (let i = 0; i < normalizedTutors.length; i++) {
-                const t = normalizedTutors[i];
-                const tPhoto = i < 8
-                    ? await compressDataUrlForCloudSync(t.photoDataUrl || "", 130, 0.68, false)
-                    : "";
-                compressedTutors.push({
-                    name: t.name,
-                    photoDataUrl: tPhoto
-                });
-            }
-
-            const payload = {
-                ...appConfig,
-                orgName: appConfig.orgName || "PKBM KARTIKA BHAKTI",
-                principalName: appConfig.principalName || "Kepala PKBM Kartika Bhakti",
-                orgLogoDataUrl: compressedLogo,
-                activeTutor: appConfig.activeTutor || "Tutor PKBM Kartika Bhakti",
-                activeTutorPhoto: compressedActivePhoto,
-                savedTutors: compressedTutors,
-                customQuestionBank: appConfig.customQuestionBank || {},
-                configRevision: Number(appConfig.configRevision || 1),
-                updatedAt: appConfig.updatedAt || Date.now()
-            };
-
             try {
-                if (urls.isFirebase) {
+                const compressedLogo = await compressDataUrlForCloudSync(appConfig.orgLogoDataUrl || "", 150, 0.8, true);
+                const compressedActiveTutorPhoto = await compressDataUrlForCloudSync(appConfig.activeTutorPhoto || "", 140, 0.72, false);
+                const normalizedTutors = (appConfig.savedTutors || []).map(normalizeTutorEntry);
+
+                const sortedTutors = [...normalizedTutors].sort((a, b) => {
+                    const aAct = a.name.toLowerCase() === String(appConfig.activeTutor || "").toLowerCase() ? -1 : 0;
+                    const bAct = b.name.toLowerCase() === String(appConfig.activeTutor || "").toLowerCase() ? -1 : 0;
+                    return aAct - bAct;
+                });
+
+                const compressedTutors = [];
+                for (let i = 0; i < sortedTutors.length; i++) {
+                    const t = sortedTutors[i];
+                    const photo = i < 12
+                        ? await compressDataUrlForCloudSync(t.photoDataUrl || "", 130, 0.68, false)
+                        : "";
+                    compressedTutors.push({ name: t.name, photoDataUrl: photo });
+                }
+
+                const payload = {
+                    ...appConfig,
+                    orgLogoDataUrl: compressedLogo,
+                    activeTutorPhoto: compressedActiveTutorPhoto,
+                    savedTutors: compressedTutors,
+                    updatedAt: Date.now()
+                };
+
+                if (urls.isJsonBlob) {
+                    return await saveJsonBlobState(urls.blobUrl, { config: payload });
+                } else if (urls.isFirebase) {
                     const res = await fetch(urls.configUrl, {
                         method: "PUT",
                         headers: { "Content-Type": "application/json" },
@@ -2010,7 +2070,9 @@ function doPost(e) {
             const urls = getCloudBaseUrls();
             if (!urls) return false;
             try {
-                if (urls.isFirebase) {
+                if (urls.isJsonBlob) {
+                    return await saveJsonBlobState(urls.blobUrl, { accounts: staffAccounts || [] });
+                } else if (urls.isFirebase) {
                     const res = await fetch(urls.accountsUrl, {
                         method: "PUT",
                         headers: { "Content-Type": "application/json" },
@@ -2034,7 +2096,9 @@ function doPost(e) {
             const urls = getCloudBaseUrls();
             if (!urls) return false;
             try {
-                if (urls.isFirebase) {
+                if (urls.isJsonBlob) {
+                    return await saveJsonBlobState(urls.blobUrl, { unlocks: retakeUnlocks || {} });
+                } else if (urls.isFirebase) {
                     const res = await fetch(urls.unlocksUrl, {
                         method: "PUT",
                         headers: { "Content-Type": "application/json" },
@@ -2062,7 +2126,14 @@ function doPost(e) {
                 let remoteCfg = null;
                 let remoteUnlocks = null;
                 let remoteAccounts = null;
-                if (urls.isFirebase) {
+                if (urls.isJsonBlob) {
+                    const blobData = await fetchJsonBlobState(urls.blobUrl);
+                    if (blobData) {
+                        remoteCfg = blobData.config || null;
+                        remoteUnlocks = blobData.unlocks || null;
+                        remoteAccounts = blobData.accounts || null;
+                    }
+                } else if (urls.isFirebase) {
                     const [cfgRes, unlRes, accRes] = await Promise.all([
                         fetch(urls.configUrl, { method: "GET", cache: "no-store" }),
                         fetch(urls.unlocksUrl, { method: "GET", cache: "no-store" }),
@@ -2333,11 +2404,19 @@ function doPost(e) {
         }
 
         async function pushSingleResultToCloud(record) {
+            const urls = getCloudBaseUrls();
             const endpoint = getActiveCloudEndpoint();
-            if (!endpoint) return false;
+            if (!endpoint || !urls) return false;
             const compact = buildCompactCloudRecord(record);
             try {
-                if (endpoint.includes("firebaseio.com") || endpoint.includes("firebasedatabase.app")) {
+                if (urls.isJsonBlob) {
+                    const existing = (await fetchJsonBlobState(urls.blobUrl)) || {};
+                    const list = Array.isArray(existing.results) ? existing.results : [];
+                    const idx = list.findIndex(r => r && r.id === compact.id);
+                    if (idx >= 0) list[idx] = compact;
+                    else list.push(compact);
+                    return await saveJsonBlobState(urls.blobUrl, { results: list });
+                } else if (urls.isFirebase) {
                     const itemUrl = endpoint.replace(/\.json(\?.*)?$/, `/${encodeURIComponent(record.id)}.json`);
                     const res = await fetch(itemUrl, {
                         method: "PUT",
@@ -2359,14 +2438,20 @@ function doPost(e) {
         }
 
         async function syncResultsWithCloud(silent = true) {
+            const urls = getCloudBaseUrls();
             const endpoint = getActiveCloudEndpoint();
             const pill = document.getElementById("cloudSyncStatusPill");
-            if (!endpoint) return;
+            if (!endpoint || !urls) return;
 
             try {
                 await syncAppConfigFromCloud();
                 let remoteRecords = [];
-                if (endpoint.includes("firebaseio.com") || endpoint.includes("firebasedatabase.app")) {
+                if (urls.isJsonBlob) {
+                    const blobData = await fetchJsonBlobState(urls.blobUrl);
+                    if (blobData && Array.isArray(blobData.results)) {
+                        remoteRecords = blobData.results.filter(item => item && item.id && item.studentName);
+                    }
+                } else if (urls.isFirebase) {
                     const res = await fetch(endpoint, { method: "GET", cache: "no-store" });
                     if (res.ok) {
                         const data = await res.json();
@@ -2437,10 +2522,13 @@ function doPost(e) {
         }
 
         async function clearCloudResults() {
+            const urls = getCloudBaseUrls();
             const endpoint = getActiveCloudEndpoint();
-            if (!endpoint) return;
+            if (!endpoint || !urls) return;
             try {
-                if (endpoint.includes("firebaseio.com") || endpoint.includes("firebasedatabase.app")) {
+                if (urls.isJsonBlob) {
+                    await saveJsonBlobState(urls.blobUrl, { results: [], unlocks: {} });
+                } else if (urls.isFirebase) {
                     await fetch(endpoint, { method: "DELETE" });
                 } else {
                     await fetch(endpoint, {
@@ -3938,8 +4026,17 @@ function doPost(e) {
                 if (sub1) params.set("mapel1", sub1);
                 if (sub2) params.set("mapel2", sub2);
             }
-            if (chosenTutor && chosenTutor !== "DEFAULT_TUTOR") {
-                params.set("pengawas", chosenTutor);
+            const effectiveTutor = (chosenTutor && chosenTutor !== "DEFAULT_TUTOR")
+                ? chosenTutor
+                : (appConfig.activeTutor || "");
+            if (effectiveTutor) {
+                params.set("pengawas", effectiveTutor);
+            }
+            if (appConfig.orgName) {
+                params.set("lembaga", appConfig.orgName);
+            }
+            if (appConfig.principalName) {
+                params.set("kepsek", appConfig.principalName);
             }
             const customCloud = getActiveCloudEndpoint();
             if (customCloud && customCloud !== DEFAULT_CLOUD_ENDPOINT) {
@@ -4134,9 +4231,19 @@ function doPost(e) {
                 appConfig.cloudEndpointUrl = dbParam;
                 try { localStorage.setItem(STORAGE_KEYS.CONFIG, JSON.stringify(appConfig)); } catch (e) {}
             }
+            const lembagaParam = params.get("lembaga");
+            if (lembagaParam && lembagaParam.trim()) {
+                appConfig.orgName = lembagaParam.trim();
+            }
+            const kepsekParam = params.get("kepsek");
+            if (kepsekParam && kepsekParam.trim()) {
+                appConfig.principalName = kepsekParam.trim();
+            }
             const pengawasParam = params.get("pengawas");
             if (pengawasParam && pengawasParam.trim()) {
                 urlAssignedTutorOverride = pengawasParam.trim();
+            }
+            if (lembagaParam || kepsekParam || pengawasParam) {
                 applyConfigToUI();
             }
 
